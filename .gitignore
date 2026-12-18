@@ -1,5 +1,9 @@
 # Never commit private Antigravity conversation data or machine metadata
 data/
+cli_data/
+rules/
+shared_skills/
+projects/
 sync_meta.json
 last_cloud_sync.json
 *.db
