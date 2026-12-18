@@ -9,7 +9,7 @@
 ## 直接下载（无需懂 Git）
 
 1. 打开 [**Releases 最新版本页面**](https://github.com/rant003/antigravity-gdrive-sync/releases/latest)
-2. 下载压缩包 `antigravity-gdrive-sync-v1.3.0.zip`
+2. 下载压缩包 `antigravity-gdrive-sync-v1.3.1.zip`
 3. 解压后把 `AntigravitySync` 文件夹放到你的网盘目录中（例如 `G:\我的云端硬盘\AntigravitySync\` 或 WPS / OneDrive 同步目录）即可按下方步骤使用。
 
 ---
@@ -52,7 +52,7 @@ Google Antigravity 默认将对话记录保存在本地（`%USERPROFILE%\.gemini
 - **双端并发冲突副本保护（v1.3.0 新增）**：同一对话若自上次同步后在两端均被修改，较旧一端会自动另存至 `_conflicts\` 目录（不会被自动清理）并生成 `conflict_report.txt` 以便事后核对。
 - **自动 SQLite WAL 落盘与行级索引合并**：单条对话 `.db` 同步前自动执行 `PRAGMA wal_checkpoint(TRUNCATE)` 与 `PRAGMA integrity_check`；每次上传/下载均通过 `merge_summaries.py` 对 `conversation_summaries.db`（含 FTS 全文搜索表）做行级合并。
 - **生态与多端配置同步（v1.3.0 新增）**：支持 **Antigravity CLI（`cli_data/`）** 安全合并、全局规则 `rules/` 同步、共享盘项目配置 `projects/` 同步，以及自动在 `~/.gemini/config/skills.json` 挂载云端 `shared_skills/` 目录。
-- **4 阶段实时进度条与防卡死退出（v1.3.0 新增）**：终端单行原地刷新百分比、速率（`MB/s`）与窗口标题；重定向 Antigravity 自身的启动日志到 `%TEMP%` 保持窗口清爽；主程序退出后若 `language_server` 超过 20 秒未退出则自动结束残留进程继续上传；内置单实例互斥锁防止重复启动。
+- **4 阶段实时进度条与防卡死退出（v1.3.1 增强）**：终端单行原地刷新百分比、速率（`MB/s`）与窗口标题；重定向 Antigravity 自身的启动日志到 `%TEMP%` 保持窗口清爽；精确区分主界面 `Antigravity.exe` 与 `sidecar_sdk` 插件后台进程，主界面退出或无窗口卡在 `Shutting down language server` 超过 20 秒时按进程树安全清理 `language_server` 与残留插件进程并继续上传；内置单实例互斥锁防止重复启动。
 - **可选启动增强**：启动前醒目提示云端最新设备与时间；自动检测并注入本地代理（支持 `ANTIGRAVITY_PROXY` / `%LOCALAPPDATA%\antigravity\proxy.txt` / Windows 系统代理 / 默认端口）、自动检测本地 `antigravity2-cn` 汉化包（未安装自动跳过）、附带 `--remote-debugging-port=0` 参数，并提供 `安全退出并同步.bat` 与 `绑定Multigravity远程同步.bat`。
 - **支持流式盘直接运行 & 固定任务栏**：无需把 Google Drive 改成占空间的「镜像文件」模式；桌面快捷方式直接指向 `powershell.exe`，可右键固定到 Windows 任务栏。
 

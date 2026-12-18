@@ -253,6 +253,267 @@ function Resolve-LocalProxy {
     return $null
 }
 
+function Get-AntigravityProcessGroups {
+    $mainProcs = @()
+    $uiHelperProcs = @()
+    $lsProcs = @()
+    $sidecarProcs = @()
+    $sidecarWrapperProcs = @()
+
+    $hwndByPid = @{}
+    try {
+        foreach ($gp in @(Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue)) {
+            $hwndByPid[[int]$gp.Id] = $gp.MainWindowHandle
+        }
+    }
+    catch {
+        # Ignore process enumeration race
+    }
+
+    try {
+        $cimProcs = @(Get-CimInstance Win32_Process -Filter "Name='Antigravity.exe' OR Name='language_server.exe' OR Name='cmd.exe'" -ErrorAction Stop)
+        $wrapperPidSet = @{}
+        foreach ($cp in $cimProcs) {
+            if ($cp.Name -ieq "cmd.exe" -and $cp.CommandLine) {
+                $cmd = [string]$cp.CommandLine
+                if (($cmd -match 'agy-node\.cmd') -or ($cmd -match 'sidecar_sdk' -and $cmd -match 'antigravity')) {
+                    $wrapperPidSet[[int]$cp.ProcessId] = $true
+                    $sidecarWrapperProcs += [pscustomobject]@{
+                        Id          = [int]$cp.ProcessId
+                        ParentId    = [int]$cp.ParentProcessId
+                        ProcessName = "cmd"
+                        CommandLine = $cmd
+                    }
+                }
+            }
+        }
+
+        foreach ($cp in $cimProcs) {
+            if ($cp.Name -ieq "Antigravity.exe") {
+                $pidInt = [int]$cp.ProcessId
+                $ppidInt = [int]$cp.ParentProcessId
+                $cmd = if ($cp.CommandLine) { [string]$cp.CommandLine } else { "" }
+                $hwnd = if ($hwndByPid.ContainsKey($pidInt)) { $hwndByPid[$pidInt] } else { [IntPtr]::Zero }
+                $item = [pscustomobject]@{
+                    Id               = $pidInt
+                    ParentId         = $ppidInt
+                    ProcessName      = "Antigravity"
+                    CommandLine      = $cmd
+                    MainWindowHandle = $hwnd
+                    HasVisibleWindow = ($hwnd -ne [IntPtr]::Zero)
+                }
+
+                if (($cmd -match 'sidecar_sdk') -or $wrapperPidSet.ContainsKey($ppidInt) -or ($cmd -match 'agy-node')) {
+                    $sidecarProcs += $item
+                }
+                elseif ($cmd -match '--type=') {
+                    $uiHelperProcs += $item
+                }
+                else {
+                    $mainProcs += $item
+                }
+            }
+            elseif ($cp.Name -ieq "language_server.exe") {
+                $lsExe = if ($cp.ExecutablePath) { [string]$cp.ExecutablePath } else { "" }
+                $lsCmd = if ($cp.CommandLine) { [string]$cp.CommandLine } else { "" }
+                $exeOrCmd = "$lsExe $lsCmd"
+                if ($exeOrCmd -match 'antigravity') {
+                    $lsProcs += [pscustomobject]@{
+                        Id               = [int]$cp.ProcessId
+                        ParentId         = [int]$cp.ParentProcessId
+                        ProcessName      = "language_server"
+                        CommandLine      = $lsCmd
+                        MainWindowHandle = [IntPtr]::Zero
+                        HasVisibleWindow = $false
+                    }
+                }
+            }
+        }
+    }
+    catch {
+        $mainProcs = @()
+        $uiHelperProcs = @()
+        $lsProcs = @()
+        $sidecarProcs = @()
+        $sidecarWrapperProcs = @()
+        foreach ($p in @(Get-Process -ErrorAction SilentlyContinue)) {
+            if ($p.ProcessName -eq "Antigravity") {
+                $hwnd = $p.MainWindowHandle
+                $mainProcs += [pscustomobject]@{
+                    Id               = [int]$p.Id
+                    ParentId         = 0
+                    ProcessName      = "Antigravity"
+                    CommandLine      = ""
+                    MainWindowHandle = $hwnd
+                    HasVisibleWindow = ($hwnd -ne [IntPtr]::Zero)
+                }
+            }
+            elseif ($p.ProcessName -eq "language_server") {
+                try {
+                    if ($p.Path -and $p.Path -match "antigravity") {
+                        $lsProcs += [pscustomobject]@{
+                            Id               = [int]$p.Id
+                            ParentId         = 0
+                            ProcessName      = "language_server"
+                            CommandLine      = ""
+                            MainWindowHandle = [IntPtr]::Zero
+                            HasVisibleWindow = $false
+                        }
+                    }
+                }
+                catch {
+                    # Ignore access denied on protected process paths
+                }
+            }
+        }
+    }
+
+    return @{
+        MainProcs           = $mainProcs
+        UiHelperProcs       = $uiHelperProcs
+        LsProcs             = $lsProcs
+        SidecarProcs        = $sidecarProcs
+        SidecarWrapperProcs = $sidecarWrapperProcs
+        AllTrackedCount     = ($mainProcs.Count + $uiHelperProcs.Count + $lsProcs.Count + $sidecarProcs.Count)
+    }
+}
+
+function Read-TextTailShared {
+    param(
+        [string]$Path,
+        [int]$MaxBytes = 32768
+    )
+    if ([string]::IsNullOrWhiteSpace($Path) -or (-not (Test-Path -LiteralPath $Path))) {
+        return $null
+    }
+    $fs = $null
+    try {
+        $share = [System.IO.FileShare]::ReadWrite -bor [System.IO.FileShare]::Delete
+        $fs = New-Object System.IO.FileStream($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, $share)
+        $len = $fs.Length
+        $readLen = [int][Math]::Min($len, [long]$MaxBytes)
+        if ($readLen -le 0) {
+            return ""
+        }
+        $offset = $len - $readLen
+        if ($offset -gt 0) {
+            [void]$fs.Seek($offset, [System.IO.SeekOrigin]::Begin)
+        }
+        $buf = New-Object byte[] $readLen
+        $totalRead = 0
+        while ($totalRead -lt $readLen) {
+            $n = $fs.Read($buf, $totalRead, ($readLen - $totalRead))
+            if ($n -le 0) {
+                break
+            }
+            $totalRead += $n
+        }
+        return [System.Text.Encoding]::UTF8.GetString($buf, 0, $totalRead)
+    }
+    catch {
+        return $null
+    }
+    finally {
+        if ($fs) {
+            try { $fs.Dispose() } catch {}
+        }
+    }
+}
+
+function Test-AntigravityShutdownLogged {
+    param(
+        [string]$LaunchOutLog,
+        [string]$ElectronMainLog,
+        [datetime]$SinceLocal
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($LaunchOutLog) -and (Test-Path -LiteralPath $LaunchOutLog)) {
+        try {
+            $fi = Get-Item -LiteralPath $LaunchOutLog -ErrorAction SilentlyContinue
+            if ($fi -and ($fi.LastWriteTime -ge $SinceLocal.AddSeconds(-5))) {
+                $tail = Read-TextTailShared -Path $LaunchOutLog -MaxBytes 32768
+                if ($tail) {
+                    $lastEvent = $null
+                    foreach ($line in ($tail -split "`r?`n")) {
+                        if ($line -match 'Starting app \(|\[Auto-Restart\] Port changed') {
+                            $lastEvent = "start"
+                        }
+                        elseif ($line -match 'Shutting down language server') {
+                            $lastEvent = "shutdown"
+                        }
+                    }
+                    if ($lastEvent -eq "shutdown") {
+                        return $true
+                    }
+                }
+            }
+        }
+        catch {
+            # Fall through to main.log check
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ElectronMainLog) -and (Test-Path -LiteralPath $ElectronMainLog)) {
+        $mainTail = Read-TextTailShared -Path $ElectronMainLog -MaxBytes 65536
+        if ($mainTail) {
+            $lastMainEvent = $null
+            $cutoff = $SinceLocal.AddSeconds(-2)
+            $culture = [System.Globalization.CultureInfo]::InvariantCulture
+            foreach ($line in ($mainTail -split "`r?`n")) {
+                if ($line -match '^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})') {
+                    $dt = [datetime]::MinValue
+                    if ([datetime]::TryParseExact($Matches[1], "yyyy-MM-dd HH:mm:ss", $culture, [System.Globalization.DateTimeStyles]::None, [ref]$dt)) {
+                        if ($dt -lt $cutoff) {
+                            continue
+                        }
+                    }
+                }
+                if ($line -match 'Starting app \(|\[Auto-Restart\] Port changed') {
+                    $lastMainEvent = "start"
+                }
+                elseif ($line -match 'Shutting down language server') {
+                    $lastMainEvent = "shutdown"
+                }
+            }
+            if ($lastMainEvent -eq "shutdown") {
+                return $true
+            }
+        }
+    }
+
+    return $false
+}
+
+function Stop-ProcessTreeSafe {
+    param([int]$ProcessId)
+    if ($ProcessId -le 0) {
+        return
+    }
+    try {
+        & taskkill.exe /F /T /PID $ProcessId 2>$null | Out-Null
+    }
+    catch {
+        # Fallback below
+    }
+    if (Get-Process -Id $ProcessId -ErrorAction SilentlyContinue) {
+        Stop-Process -Id $ProcessId -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Stop-AntigravityBackgroundResidue {
+    $groups = Get-AntigravityProcessGroups
+    foreach ($lp in $groups.LsProcs) {
+        Stop-ProcessTreeSafe -ProcessId $lp.Id
+    }
+    $afterLs = Get-AntigravityProcessGroups
+    foreach ($wp in $afterLs.SidecarWrapperProcs) {
+        Stop-ProcessTreeSafe -ProcessId $wp.Id
+    }
+    foreach ($sp in $afterLs.SidecarProcs) {
+        Stop-Process -Id $sp.Id -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Get-RunningAntigravityProcesses {
     $result = @()
     $procs = Get-Process -ErrorAction SilentlyContinue
@@ -1694,7 +1955,7 @@ function New-SyncMetadata {
 
 function Show-Status {
     $exe = Get-AntigravityExe
-    $running = @(Get-RunningAntigravityProcesses)
+    $procGroups = Get-AntigravityProcessGroups
     $cloudMeta = Read-JsonFile -Path $CloudMetaPath
     $localMeta = Read-JsonFile -Path $LocalMetaPath
     $localConvCount = @(Get-ChildItem -Path (Join-Path $LocalRoot "conversations") -Filter "*.db" -File -ErrorAction SilentlyContinue).Count
@@ -1741,7 +2002,13 @@ function Show-Status {
         Write-Host "冲突保留记录 : $conflictArchiveCount 次 (目录: $ConflictRoot)" -ForegroundColor Yellow
     }
     Write-Host "主程序路径   : $(if ($exe) { $exe } else { '未找到' })"
-    Write-Host "当前运行状态 : $(if ($running.Count -gt 0) { "运行中 ($($running.Count) 个进程)" } else { '未运行' })"
+    $statusProcText = if ($procGroups.AllTrackedCount -gt 0) {
+        "运行中 (主程序 $($procGroups.MainProcs.Count) / 界面子进程 $($procGroups.UiHelperProcs.Count) / language_server $($procGroups.LsProcs.Count) / 插件后台 $($procGroups.SidecarProcs.Count))"
+    }
+    else {
+        "未运行"
+    }
+    Write-Host "当前运行状态 : $statusProcText"
     $locScript = Get-LocalizationScript
     $isLoc = Test-AntigravityLocalized -ExePath $exe
     $locText = if ($isLoc) { "已汉化" } elseif ($locScript) { "未汉化 (下次通过同步器启动时将自动注入)" } else { "未汉化 (未找到本地汉化仓库)" }
@@ -1893,10 +2160,16 @@ function Invoke-Launch {
 
         Write-RemoteLaunchLog "开始执行自动同步启动流程 (NonInteractive=$NonInteractive)。"
 
-        $running = @(Get-RunningAntigravityProcesses)
-        if ($running.Count -gt 0) {
+        $startGroups = Get-AntigravityProcessGroups
+        if ($startGroups.MainProcs.Count -eq 0 -and $startGroups.UiHelperProcs.Count -eq 0 -and $startGroups.LsProcs.Count -eq 0 -and ($startGroups.SidecarProcs.Count -gt 0 -or $startGroups.SidecarWrapperProcs.Count -gt 0)) {
+            Write-Host "[提示] 检测到上次残留的 $($startGroups.SidecarProcs.Count) 个插件后台进程（主程序未运行），正在自动清理后启动..." -ForegroundColor Yellow
+            Write-RemoteLaunchLog "检测到上次残留的 $($startGroups.SidecarProcs.Count) 个插件后台进程（主程序未运行），正在自动清理后启动。" "WARN"
+            Stop-AntigravityBackgroundResidue
+            Start-Sleep -Seconds 1
+        }
+        elseif ($startGroups.MainProcs.Count -gt 0 -or $startGroups.UiHelperProcs.Count -gt 0 -or $startGroups.LsProcs.Count -gt 0) {
             Write-Host "[警告] 检测到 Antigravity 已经在运行中！为防止损坏对话数据库，请先退出当前 Antigravity 再使用自动同步启动器。" -ForegroundColor Red
-            Write-RemoteLaunchLog "检测到 Antigravity 已在运行中（共 $($running.Count) 个进程），已安全跳过重复启动。" "WARN"
+            Write-RemoteLaunchLog "检测到 Antigravity 已在运行中（主程序: $($startGroups.MainProcs.Count), 界面子进程: $($startGroups.UiHelperProcs.Count), language_server: $($startGroups.LsProcs.Count)），已安全跳过重复启动。" "WARN"
             if (-not $NonInteractive) {
                 Read-Host "按回车键关闭窗口"
             }
@@ -2002,6 +2275,8 @@ function Invoke-Launch {
             }
             $launchArgs = @("--remote-debugging-port=0")
             Write-Host "[启动] 已附带启动参数: $($launchArgs -join ' ')（支持插件悬浮胶囊挂载）" -ForegroundColor DarkCyan
+            $launchStartLocal = Get-Date
+            $electronMainLog = Join-Path $env:APPDATA "Antigravity\logs\main.log"
             $outLog = Join-Path $env:TEMP "antigravity_launch_out.log"
             $errLog = Join-Path $env:TEMP "antigravity_launch_err.log"
             try {
@@ -2045,55 +2320,86 @@ function Invoke-Launch {
 
         Write-RemoteLaunchLog "Antigravity 进程已启动，后台退出上传守护已就位。"
 
-        # Monitor until all Antigravity processes exit (with orphan language_server timeout guard)
-        $lsWaitStart = $null
+        # Monitor until all Antigravity processes exit (with orphan language_server/sidecar & headless shutdown timeout guard)
+        $shutdownWaitStart = $null
         $lsTimeoutSec = 20
-        $lsCleanedCleanly = $false
+        $bgCleanedCleanly = $false
         while ($true) {
-            $allProcs = @(Get-RunningAntigravityProcesses)
-            if ($allProcs.Count -eq 0) {
-                if ($lsWaitStart) {
-                    $lsCleanedCleanly = $true
+            $groups = Get-AntigravityProcessGroups
+            $guiCount = $groups.MainProcs.Count + $groups.UiHelperProcs.Count
+            $bgCount = $groups.LsProcs.Count + $groups.SidecarProcs.Count + $groups.SidecarWrapperProcs.Count
+
+            if ($guiCount -eq 0 -and $bgCount -eq 0) {
+                if ($shutdownWaitStart) {
+                    $bgCleanedCleanly = $true
                 }
                 break
             }
 
-            $mainProcs = @($allProcs | Where-Object { $_.ProcessName -eq "Antigravity" })
-            $lsProcs = @($allProcs | Where-Object { $_.ProcessName -eq "language_server" })
+            $hasMainWindow = (@($groups.MainProcs | Where-Object { $_.HasVisibleWindow }).Count -gt 0)
+            $inShutdownWait = $false
+            $waitReason = ""
+            if ($guiCount -eq 0 -and $bgCount -gt 0) {
+                $inShutdownWait = $true
+                $waitReason = "residue"
+            }
+            elseif ($guiCount -gt 0 -and (-not $hasMainWindow) -and (Test-AntigravityShutdownLogged -LaunchOutLog $outLog -ElectronMainLog $electronMainLog -SinceLocal $launchStartLocal)) {
+                $inShutdownWait = $true
+                $waitReason = "headless_shutdown"
+            }
 
-            if ($mainProcs.Count -gt 0) {
-                if ($lsWaitStart) {
-                    $lsWaitStart = $null
+            if (-not $inShutdownWait) {
+                if ($shutdownWaitStart) {
+                    $shutdownWaitStart = $null
                     Write-ProgressLine -Text "检测到主程序仍在运行，继续等待使用完成..." -Final -Color "Cyan"
                     Set-SyncWindowTitle "Antigravity (自动同步)"
                 }
                 Start-Sleep -Seconds 3
+                continue
             }
-            elseif ($lsProcs.Count -gt 0) {
-                if (-not $lsWaitStart) {
-                    $lsWaitStart = [DateTime]::UtcNow
-                }
-                $waitedSec = [int][math]::Floor(([DateTime]::UtcNow - $lsWaitStart).TotalSeconds)
-                Write-ProgressLine -Text ("主程序已退出，正在等待后台 language_server 正常关闭 (已等待 {0}/{1} 秒, 进程数: {2})..." -f $waitedSec, $lsTimeoutSec, $lsProcs.Count) -Color "Yellow"
-                Set-SyncWindowTitle ("Antigravity 正在退出 ({0}/{1}s)" -f $waitedSec, $lsTimeoutSec)
 
-                if ($waitedSec -ge $lsTimeoutSec) {
-                    Write-ProgressLine -Text ("[提示] 后台 language_server 超过 {0} 秒未自行退出，正在结束残留进程以继续同步..." -f $lsTimeoutSec) -Final -Color "Yellow"
-                    foreach ($lp in $lsProcs) {
-                        Stop-Process -Id $lp.Id -Force -ErrorAction SilentlyContinue
-                    }
-                    Start-Sleep -Seconds 2
-                    break
-                }
-                Start-Sleep -Seconds 2
+            if (-not $shutdownWaitStart) {
+                $shutdownWaitStart = [DateTime]::UtcNow
+            }
+            $waitedSec = [int][math]::Floor(([DateTime]::UtcNow - $shutdownWaitStart).TotalSeconds)
+
+            if ($waitReason -eq "residue") {
+                Write-ProgressLine -Text ("主程序已退出，正在等待后台进程正常关闭 (已等待 {0}/{1} 秒, language_server: {2}, 插件后台: {3})..." -f $waitedSec, $lsTimeoutSec, $groups.LsProcs.Count, $groups.SidecarProcs.Count) -Color "Yellow"
             }
             else {
-                Start-Sleep -Seconds 2
+                Write-ProgressLine -Text ("检测到 Antigravity 已触发退出，正在等待后台关停 (已等待 {0}/{1} 秒, 主进程: {2}, language_server: {3}, 插件后台: {4})..." -f $waitedSec, $lsTimeoutSec, $groups.MainProcs.Count, $groups.LsProcs.Count, $groups.SidecarProcs.Count) -Color "Yellow"
             }
+            Set-SyncWindowTitle ("Antigravity 正在退出 ({0}/{1}s)" -f $waitedSec, $lsTimeoutSec)
+
+            if ($waitedSec -ge $lsTimeoutSec) {
+                Write-ProgressLine -Text ("[提示] 后台进程超过 {0} 秒未自行退出，正在结束残留进程以继续同步..." -f $lsTimeoutSec) -Final -Color "Yellow"
+                Write-RemoteLaunchLog "退出等待超时 (${lsTimeoutSec}s, reason=$waitReason)，正在清理 language_server 与残留插件进程 (LS=$($groups.LsProcs.Count), Sidecar=$($groups.SidecarProcs.Count), Main=$($groups.MainProcs.Count))。" "WARN"
+                Stop-AntigravityBackgroundResidue
+
+                for ($k = 0; $k -lt 5; $k++) {
+                    Start-Sleep -Seconds 1
+                    $remainGroups = Get-AntigravityProcessGroups
+                    if (($remainGroups.MainProcs.Count + $remainGroups.UiHelperProcs.Count) -eq 0) {
+                        break
+                    }
+                }
+
+                $finalGroups = Get-AntigravityProcessGroups
+                $finalHasWindow = (@($finalGroups.MainProcs | Where-Object { $_.HasVisibleWindow }).Count -gt 0)
+                if (-not $finalHasWindow) {
+                    foreach ($gp in @($finalGroups.MainProcs + $finalGroups.UiHelperProcs)) {
+                        Stop-Process -Id $gp.Id -Force -ErrorAction SilentlyContinue
+                    }
+                    Stop-AntigravityBackgroundResidue
+                    Start-Sleep -Seconds 2
+                }
+                break
+            }
+            Start-Sleep -Seconds 2
         }
 
-        if ($lsCleanedCleanly) {
-            Write-ProgressLine -Text "后台 language_server 已正常关闭。" -Final -Color "Green"
+        if ($bgCleanedCleanly) {
+            Write-ProgressLine -Text "后台进程已正常关闭。" -Final -Color "Green"
         }
         Set-SyncWindowTitle "Antigravity (自动同步)"
 
@@ -2593,20 +2899,20 @@ function Invoke-GracefulQuit {
         # Fallback if CIM query is unavailable
     }
 
-    $mainProcs = @(Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue)
-    if ($mainProcs.Count -eq 0) {
-        $lsOnly = @(Get-RunningAntigravityProcesses)
-        if ($lsOnly.Count -eq 0) {
-            Write-Host "[提示] Antigravity 当前未运行，无需关闭。" -ForegroundColor Yellow
-            return
-        }
+    $groups = Get-AntigravityProcessGroups
+    if ($groups.AllTrackedCount -eq 0 -and $groups.SidecarWrapperProcs.Count -eq 0) {
+        Write-Host "[提示] Antigravity 当前未运行，无需关闭。" -ForegroundColor Yellow
+        return
     }
 
-    Write-Host "正在温和关闭 Antigravity（共 $($mainProcs.Count) 个主进程）..." -ForegroundColor Cyan
-    foreach ($mp in $mainProcs) {
+    $windowedMains = @($groups.MainProcs | Where-Object { $_.HasVisibleWindow })
+    $guiTotal = $groups.MainProcs.Count + $groups.UiHelperProcs.Count
+    Write-Host "正在温和关闭 Antigravity（主程序: $($groups.MainProcs.Count), 界面子进程: $($groups.UiHelperProcs.Count), language_server: $($groups.LsProcs.Count), 插件后台: $($groups.SidecarProcs.Count)）..." -ForegroundColor Cyan
+    foreach ($mp in $windowedMains) {
         try {
-            if ($mp.MainWindowHandle -ne [IntPtr]::Zero) {
-                [void]$mp.CloseMainWindow()
+            $procObj = Get-Process -Id $mp.Id -ErrorAction SilentlyContinue
+            if ($procObj -and $procObj.MainWindowHandle -ne [IntPtr]::Zero) {
+                [void]$procObj.CloseMainWindow()
             }
         }
         catch {
@@ -2615,24 +2921,42 @@ function Invoke-GracefulQuit {
     }
 
     $graceSec = 12
-    for ($i = 0; $i -lt $graceSec; $i++) {
-        Start-Sleep -Seconds 1
-        $remain = @(Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue)
-        if ($remain.Count -eq 0) {
-            break
+    if ($guiTotal -gt 0) {
+        for ($i = 0; $i -lt $graceSec; $i++) {
+            Start-Sleep -Seconds 1
+            $remGroups = Get-AntigravityProcessGroups
+            if (($remGroups.MainProcs.Count + $remGroups.UiHelperProcs.Count) -eq 0) {
+                break
+            }
         }
-    }
 
-    $stubborn = @(Get-Process -Name "Antigravity" -ErrorAction SilentlyContinue)
-    if ($stubborn.Count -gt 0) {
-        Write-Host "主程序在 ${graceSec} 秒内未完全退出（可能常驻系统托盘），正在结束剩余主进程..." -ForegroundColor Yellow
-        foreach ($sp in $stubborn) {
-            Stop-Process -Id $sp.Id -Force -ErrorAction SilentlyContinue
+        $stubbornGroups = Get-AntigravityProcessGroups
+        $stubbornGui = @($stubbornGroups.MainProcs + $stubbornGroups.UiHelperProcs)
+        if ($stubbornGui.Count -gt 0) {
+            Write-Host "主程序在 ${graceSec} 秒内未完全退出（可能常驻系统托盘或卡在关停），正在结束剩余界面进程..." -ForegroundColor Yellow
+            foreach ($sg in $stubbornGui) {
+                Stop-Process -Id $sg.Id -Force -ErrorAction SilentlyContinue
+            }
+            Start-Sleep -Seconds 2
         }
-        Start-Sleep -Seconds 2
     }
 
     if ($watcherPids.Count -gt 0) {
+        $bgWaitSec = 8
+        for ($b = 0; $b -lt $bgWaitSec; $b++) {
+            $bgRem = Get-AntigravityProcessGroups
+            if (($bgRem.LsProcs.Count + $bgRem.SidecarProcs.Count + $bgRem.SidecarWrapperProcs.Count) -eq 0) {
+                break
+            }
+            Start-Sleep -Seconds 1
+        }
+        $bgLeft = Get-AntigravityProcessGroups
+        if (($bgLeft.LsProcs.Count + $bgLeft.SidecarProcs.Count + $bgLeft.SidecarWrapperProcs.Count) -gt 0) {
+            Write-Host "检测到残留后台或插件进程，正在清理以解锁自动上传..." -ForegroundColor Yellow
+            Stop-AntigravityBackgroundResidue
+            Start-Sleep -Seconds 2
+        }
+
         Write-Host "[成功] 已关闭 Antigravity，后台自动同步守护进程 (PID: $($watcherPids -join ', ')) 正在完成云端上传。" -ForegroundColor Green
         if (-not $NonInteractive) {
             $waitMax = 90
@@ -2649,20 +2973,23 @@ function Invoke-GracefulQuit {
         return
     }
 
-    # No launch watcher was running: wait for language_server exit and upload directly
-    Write-Host "未检测到自动同步启动器后台进程，等待 language_server 退出后直接安全合并上传..." -ForegroundColor Cyan
-    for ($k = 0; $k -lt 20; $k++) {
-        $allLeft = @(Get-RunningAntigravityProcesses)
-        if ($allLeft.Count -eq 0) {
+    # No launch watcher was running: wait for language_server and sidecar exit and upload directly
+    Write-Host "未检测到自动同步启动器后台进程，等待 language_server 与插件后台退出后直接安全合并上传..." -ForegroundColor Cyan
+    for ($k = 0; $k -lt 8; $k++) {
+        $allLeft = Get-AntigravityProcessGroups
+        if ($allLeft.AllTrackedCount -eq 0 -and $allLeft.SidecarWrapperProcs.Count -eq 0) {
             break
         }
         Start-Sleep -Seconds 1
     }
-    $orphanLs = @(Get-RunningAntigravityProcesses)
-    foreach ($ol in $orphanLs) {
-        Stop-Process -Id $ol.Id -Force -ErrorAction SilentlyContinue
+    $orphanGroups = Get-AntigravityProcessGroups
+    if ($orphanGroups.AllTrackedCount -gt 0 -or $orphanGroups.SidecarWrapperProcs.Count -gt 0) {
+        foreach ($og in @($orphanGroups.MainProcs + $orphanGroups.UiHelperProcs)) {
+            Stop-Process -Id $og.Id -Force -ErrorAction SilentlyContinue
+        }
+        Stop-AntigravityBackgroundResidue
+        Start-Sleep -Seconds 2
     }
-    Start-Sleep -Seconds 2
     Invoke-Upload
 }
 
